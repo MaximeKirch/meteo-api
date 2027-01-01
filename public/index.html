@@ -5,13 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Station meteo</title>
 <style>
-  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; max-width: 900px; margin-inline: auto; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; max-width: 960px; margin-inline: auto; }
   .cards { display: flex; gap: 12px; margin-bottom: 16px; }
   .card { flex: 1; border: 1px solid #ccc; border-radius: 8px; padding: 12px; }
   .card b { font-size: 2rem; display: block; }
   select, button { font-size: 1rem; padding: 4px 8px; }
-  svg { width: 100%; height: 260px; border: 1px solid #ddd; border-radius: 8px; margin-top: 12px; }
-  .muted { color: #666; font-size: .85rem; }
+  #wrap { position: relative; margin-top: 12px; }
+  svg { display: block; width: 100%; height: 300px; border: 1px solid #ddd; border-radius: 8px; touch-action: pan-y; }
+  #tip { position: absolute; top: 8px; display: none; pointer-events: none; background: rgba(255,255,255,.95);
+         border: 1px solid #bbb; border-radius: 6px; padding: 4px 8px; font-size: .8rem; line-height: 1.35; white-space: nowrap; }
+  .muted { color: #666; font-size: .85rem; margin: 6px 0; }
+  .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 4px; }
 </style>
 </head>
 <body>
@@ -32,12 +36,25 @@
 </label>
 <button id="keybtn">Changer la cle</button>
 <p class="muted" id="status"></p>
-<svg id="chart" viewBox="0 0 800 260" preserveAspectRatio="none"></svg>
-<p class="muted">Bleu : humidite (%). Orange : temperature (C). Ligne pointillee : 60 % d'humidite.</p>
+<p class="muted" id="stats"></p>
+<div id="wrap">
+  <svg id="chart" role="img" aria-label="Graphique temperature et humidite"></svg>
+  <div id="tip"></div>
+</div>
+<p class="muted legend">
+  <i style="background:#1f77b4"></i>Humidite, axe de gauche (%)
+  &nbsp; <i style="background:#ff7f0e"></i>Temperature, axe de droite (C)
+  &nbsp; Pointilles : seuil de 60 %. Passe la souris ou le doigt sur le graphique pour lire une valeur.
+</p>
 
 <script>
-const statusEl = document.getElementById('status');
-const hoursEl = document.getElementById('hours');
+const $ = id => document.getElementById(id);
+const hoursEl = $('hours'), statusEl = $('status'), statsEl = $('stats');
+const svg = $('chart'), wrap = $('wrap'), tip = $('tip');
+const COLOR_H = '#1f77b4', COLOR_T = '#ff7f0e';
+const GAP_MIN_MS = 10 * 60000;
+let rows = [];
+let view = null;
 
 function getKey() {
   let key = null;
@@ -48,7 +65,7 @@ function getKey() {
   }
   return key;
 }
-document.getElementById('keybtn').onclick = () => {
+$('keybtn').onclick = () => {
   try { localStorage.removeItem('apiKey'); } catch {}
   refresh();
 };
@@ -63,43 +80,199 @@ async function api(path) {
   return res.json();
 }
 
-function line(points, xOf, yOf, color) {
-  if (!points.length) return '';
-  const d = points.map((p, i) => (i ? 'L' : 'M') + xOf(p).toFixed(1) + ' ' + yOf(p).toFixed(1)).join(' ');
-  return `<path d="${d}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
+// ---------- echelles ----------
+function niceStep(raw) {
+  const p = 10 ** Math.floor(Math.log10(raw));
+  const f = raw / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
 }
 
-function draw(rows) {
-  const svg = document.getElementById('chart');
-  if (!rows.length) { svg.innerHTML = ''; return; }
-  const t0 = rows[0].created_at, t1 = rows[rows.length - 1].created_at;
-  const span = Math.max(t1 - t0, 1);
-  const xOf = p => 10 + (p.created_at - t0) / span * 780;
-  const scale = (v, min, max) => 250 - (v - min) / (max - min) * 240;
-  const temps = rows.map(r => r.temperature);
-  const tMin = Math.min(...temps) - 1, tMax = Math.max(...temps) + 1;
-  const y60 = scale(60, 0, 100);
-  svg.innerHTML =
-    `<line x1="0" x2="800" y1="${y60}" y2="${y60}" stroke="#999" stroke-dasharray="6 6" vector-effect="non-scaling-stroke"/>` +
-    line(rows, xOf, r => scale(r.humidity, 0, 100), '#1f77b4') +
-    line(rows, xOf, r => scale(r.temperature, tMin, tMax), '#ff7f0e');
+// Bornes "rondes" autour des donnees, avec une amplitude minimale pour ne pas ecraser une courbe plate
+function niceScale(min, max, minSpan, bounds) {
+  const span = Math.max(max - min, minSpan);
+  const mid = (min + max) / 2;
+  let lo = mid - span / 2 - span * 0.1;
+  let hi = mid + span / 2 + span * 0.1;
+  const step = niceStep((hi - lo) / 5);
+  lo = Math.floor(lo / step) * step;
+  hi = Math.ceil(hi / step) * step;
+  if (bounds) { lo = Math.max(lo, bounds[0]); hi = Math.min(hi, bounds[1]); }
+  const ticks = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + step / 1000; v += step) {
+    ticks.push(Math.round(v * 1000) / 1000);
+  }
+  return { lo, hi, ticks };
 }
 
+const T_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, 10080].map(m => m * 60000);
+
+function timeTicks(t0, t1) {
+  const span = t1 - t0;
+  const step = T_STEPS.find(s => span / s <= 7) ?? T_STEPS[T_STEPS.length - 1];
+  const off = new Date(t0).getTimezoneOffset() * 60000; // aligne sur l'heure locale
+  const ticks = [];
+  for (let t = Math.ceil((t0 - off) / step) * step + off; t <= t1; t += step) ticks.push(t);
+  return { ticks, step };
+}
+
+const p2 = n => String(n).padStart(2, '0');
+function fmtTick(t, step, multiDay) {
+  const d = new Date(t);
+  if (step >= 86400000) return `${p2(d.getDate())}/${p2(d.getMonth() + 1)}`;
+  const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  return multiDay ? `${p2(d.getDate())}/${p2(d.getMonth() + 1)} ${hm}` : hm;
+}
+function fmtFull(t) {
+  const d = new Date(t);
+  return `${p2(d.getDate())}/${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+}
+const r1 = v => +v.toFixed(1);
+
+// ---------- donnees ----------
+function downsample(data, max = 1200) {
+  const pts = data.map(r => ({ t: r.created_at, temp: r.temperature, hum: r.humidity }));
+  if (pts.length <= max) return pts;
+  const size = Math.ceil(pts.length / max);
+  const out = [];
+  for (let i = 0; i < pts.length; i += size) {
+    const c = pts.slice(i, i + size);
+    const avg = k => c.reduce((s, p) => s + p[k], 0) / c.length;
+    out.push({ t: avg('t'), temp: avg('temp'), hum: avg('hum') });
+  }
+  return out;
+}
+
+function medianGap(pts) {
+  if (pts.length < 2) return 0;
+  const gaps = [];
+  for (let i = 1; i < pts.length; i++) gaps.push(pts[i].t - pts[i - 1].t);
+  gaps.sort((a, b) => a - b);
+  return gaps[Math.floor(gaps.length / 2)];
+}
+
+// Coupe la ligne quand il manque des mesures (coupure WiFi, ESP32 eteint...)
+function pathOf(pts, xOf, yOf, gapMs) {
+  let d = '';
+  pts.forEach((p, i) => {
+    const cmd = i === 0 || p.t - pts[i - 1].t > gapMs ? 'M' : 'L';
+    d += `${cmd}${xOf(p.t).toFixed(1)} ${yOf(p).toFixed(1)} `;
+  });
+  return d;
+}
+
+// ---------- dessin ----------
+function draw() {
+  const W = Math.max(wrap.clientWidth || 800, 320), H = 300;
+  const m = { l: 44, r: 44, t: 12, b: 28 };
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const pts = downsample(rows);
+  view = null;
+
+  if (pts.length < 2) {
+    svg.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="#888" font-size="14">Pas assez de mesures pour tracer une courbe</text>`;
+    return;
+  }
+
+  const t0 = pts[0].t, t1 = pts[pts.length - 1].t;
+  const w = W - m.l - m.r, h = H - m.t - m.b;
+  const hums = pts.map(p => p.hum), temps = pts.map(p => p.temp);
+  const hs = niceScale(Math.min(...hums), Math.max(...hums), 10, [0, 100]);
+  const ts = niceScale(Math.min(...temps), Math.max(...temps), 4);
+  const xOf = t => m.l + (t - t0) / (t1 - t0) * w;
+  const yH = v => m.t + (1 - (v - hs.lo) / (hs.hi - hs.lo)) * h;
+  const yT = v => m.t + (1 - (v - ts.lo) / (ts.hi - ts.lo)) * h;
+  const gapMs = Math.max(GAP_MIN_MS, medianGap(pts) * 3);
+  const multiDay = new Date(t0).toDateString() !== new Date(t1).toDateString();
+  const tt = timeTicks(t0, t1);
+
+  let s = '';
+  // grille horizontale + axe humidite (gauche)
+  hs.ticks.forEach(v => {
+    const y = yH(v).toFixed(1);
+    s += `<line x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}" stroke="#eee"/>`;
+    s += `<text x="${m.l - 6}" y="${+y + 4}" text-anchor="end" font-size="11" fill="${COLOR_H}">${v}%</text>`;
+  });
+  // axe temperature (droite)
+  ts.ticks.forEach(v => {
+    s += `<text x="${W - m.r + 6}" y="${(yT(v) + 4).toFixed(1)}" text-anchor="start" font-size="11" fill="${COLOR_T}">${v}\u00b0</text>`;
+  });
+  // axe du temps (bas) + grille verticale
+  tt.ticks.forEach(t => {
+    const x = xOf(t).toFixed(1);
+    s += `<line x1="${x}" x2="${x}" y1="${m.t}" y2="${H - m.b}" stroke="#f3f3f3"/>`;
+    s += `<text x="${x}" y="${H - 9}" text-anchor="middle" font-size="11" fill="#666">${fmtTick(t, tt.step, multiDay)}</text>`;
+  });
+  s += `<line x1="${m.l}" x2="${W - m.r}" y1="${H - m.b}" y2="${H - m.b}" stroke="#bbb"/>`;
+  // seuil 60 %
+  if (60 > hs.lo && 60 < hs.hi) {
+    const y = yH(60).toFixed(1);
+    s += `<line x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}" stroke="#888" stroke-dasharray="6 5"/>`;
+    s += `<text x="${m.l + 6}" y="${+y - 4}" font-size="11" fill="#888">seuil 60 %</text>`;
+  }
+  // courbes
+  s += `<path d="${pathOf(pts, xOf, p => yH(p.hum), gapMs)}" fill="none" stroke="${COLOR_H}" stroke-width="2" stroke-linejoin="round"/>`;
+  s += `<path d="${pathOf(pts, xOf, p => yT(p.temp), gapMs)}" fill="none" stroke="${COLOR_T}" stroke-width="2" stroke-linejoin="round"/>`;
+  // survol
+  s += `<g id="hover" style="display:none">
+          <line id="hline" y1="${m.t}" y2="${H - m.b}" stroke="#555" stroke-dasharray="3 3"/>
+          <circle id="hdotH" r="4" fill="${COLOR_H}" stroke="#fff" stroke-width="1.5"/>
+          <circle id="hdotT" r="4" fill="${COLOR_T}" stroke="#fff" stroke-width="1.5"/>
+        </g>`;
+  svg.innerHTML = s;
+  view = { W, H, m, w, t0, t1, pts, xOf, yH, yT };
+}
+
+function hover(clientX) {
+  if (!view) return;
+  const { W, m, w, t0, t1, pts, xOf, yH, yT } = view;
+  const rect = svg.getBoundingClientRect();
+  const px = (clientX - rect.left) * (W / rect.width);
+  const t = t0 + (px - m.l) / w * (t1 - t0);
+  let best = pts[0];
+  for (const p of pts) if (Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
+  const x = xOf(best.t);
+  $('hover').style.display = '';
+  $('hline').setAttribute('x1', x); $('hline').setAttribute('x2', x);
+  $('hdotH').setAttribute('cx', x); $('hdotH').setAttribute('cy', yH(best.hum));
+  $('hdotT').setAttribute('cx', x); $('hdotT').setAttribute('cy', yT(best.temp));
+  tip.innerHTML = `<b>${fmtFull(best.t)}</b><br>Humidite : ${r1(best.hum)} %<br>Temperature : ${r1(best.temp)} C`;
+  tip.style.display = 'block';
+  const tw = tip.offsetWidth || 140;
+  tip.style.left = Math.max(0, Math.min(x * (rect.width / W) + 12, rect.width - tw)) + 'px';
+}
+function unhover() {
+  const g = $('hover');
+  if (g) g.style.display = 'none';
+  tip.style.display = 'none';
+}
+svg.addEventListener('pointermove', e => hover(e.clientX));
+svg.addEventListener('pointerdown', e => hover(e.clientX));
+svg.addEventListener('pointerleave', unhover);
+window.addEventListener('resize', draw);
+
+// ---------- rafraichissement ----------
 async function refresh() {
   try {
-    const [latest, rows] = await Promise.all([
+    const [latest, data] = await Promise.all([
       api('/measure/latest').catch(() => null),
       api('/measure?hours=' + hoursEl.value),
     ]);
+    rows = data;
     if (latest) {
-      document.getElementById('temp').textContent = latest.temperature + ' C';
-      document.getElementById('hum').textContent = latest.humidity + ' %';
+      $('temp').textContent = latest.temperature + ' C';
+      $('hum').textContent = latest.humidity + ' %';
       const ageMin = Math.round((Date.now() - latest.created_at) / 60000);
       statusEl.textContent = `Derniere mesure il y a ${ageMin} min, ${rows.length} points`;
     } else {
       statusEl.textContent = 'Aucune mesure pour le moment';
     }
-    draw(rows);
+    if (rows.length) {
+      const hu = rows.map(r => r.humidity), te = rows.map(r => r.temperature);
+      statsEl.textContent = `Sur la periode : humidite de ${Math.min(...hu)} a ${Math.max(...hu)} %, temperature de ${Math.min(...te)} a ${Math.max(...te)} C`;
+    } else {
+      statsEl.textContent = '';
+    }
+    draw();
   } catch (e) {
     statusEl.textContent = e.message;
   }
