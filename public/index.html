@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Station meteo</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; max-width: 900px; margin-inline: auto; }
+  .cards { display: flex; gap: 12px; margin-bottom: 16px; }
+  .card { flex: 1; border: 1px solid #ccc; border-radius: 8px; padding: 12px; }
+  .card b { font-size: 2rem; display: block; }
+  select, button { font-size: 1rem; padding: 4px 8px; }
+  svg { width: 100%; height: 260px; border: 1px solid #ddd; border-radius: 8px; margin-top: 12px; }
+  .muted { color: #666; font-size: .85rem; }
+</style>
+</head>
+<body>
+<h1>Station meteo</h1>
+<div class="cards">
+  <div class="card">Temperature<b id="temp">-</b></div>
+  <div class="card">Humidite<b id="hum">-</b></div>
+</div>
+<label>Periode :
+  <select id="hours">
+    <option value="1">1 heure</option>
+    <option value="6">6 heures</option>
+    <option value="24" selected>24 heures</option>
+    <option value="72">3 jours</option>
+    <option value="168">7 jours</option>
+    <option value="720">30 jours</option>
+  </select>
+</label>
+<button id="keybtn">Changer la cle</button>
+<p class="muted" id="status"></p>
+<svg id="chart" viewBox="0 0 800 260" preserveAspectRatio="none"></svg>
+<p class="muted">Bleu : humidite (%). Orange : temperature (C). Ligne pointillee : 60 % d'humidite.</p>
+
+<script>
+const statusEl = document.getElementById('status');
+const hoursEl = document.getElementById('hours');
+
+function getKey() {
+  let key = null;
+  try { key = localStorage.getItem('apiKey'); } catch {}
+  if (!key) {
+    key = prompt('Cle API :') || '';
+    try { localStorage.setItem('apiKey', key); } catch {}
+  }
+  return key;
+}
+document.getElementById('keybtn').onclick = () => {
+  try { localStorage.removeItem('apiKey'); } catch {}
+  refresh();
+};
+
+async function api(path) {
+  const res = await fetch(path, { headers: { 'X-API-Key': getKey() } });
+  if (res.status === 401) {
+    try { localStorage.removeItem('apiKey'); } catch {}
+    throw new Error('Cle refusee');
+  }
+  if (!res.ok) throw new Error('Erreur ' + res.status);
+  return res.json();
+}
+
+function line(points, xOf, yOf, color) {
+  if (!points.length) return '';
+  const d = points.map((p, i) => (i ? 'L' : 'M') + xOf(p).toFixed(1) + ' ' + yOf(p).toFixed(1)).join(' ');
+  return `<path d="${d}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
+}
+
+function draw(rows) {
+  const svg = document.getElementById('chart');
+  if (!rows.length) { svg.innerHTML = ''; return; }
+  const t0 = rows[0].created_at, t1 = rows[rows.length - 1].created_at;
+  const span = Math.max(t1 - t0, 1);
+  const xOf = p => 10 + (p.created_at - t0) / span * 780;
+  const scale = (v, min, max) => 250 - (v - min) / (max - min) * 240;
+  const temps = rows.map(r => r.temperature);
+  const tMin = Math.min(...temps) - 1, tMax = Math.max(...temps) + 1;
+  const y60 = scale(60, 0, 100);
+  svg.innerHTML =
+    `<line x1="0" x2="800" y1="${y60}" y2="${y60}" stroke="#999" stroke-dasharray="6 6" vector-effect="non-scaling-stroke"/>` +
+    line(rows, xOf, r => scale(r.humidity, 0, 100), '#1f77b4') +
+    line(rows, xOf, r => scale(r.temperature, tMin, tMax), '#ff7f0e');
+}
+
+async function refresh() {
+  try {
+    const [latest, rows] = await Promise.all([
+      api('/measure/latest').catch(() => null),
+      api('/measure?hours=' + hoursEl.value),
+    ]);
+    if (latest) {
+      document.getElementById('temp').textContent = latest.temperature + ' C';
+      document.getElementById('hum').textContent = latest.humidity + ' %';
+      const ageMin = Math.round((Date.now() - latest.created_at) / 60000);
+      statusEl.textContent = `Derniere mesure il y a ${ageMin} min, ${rows.length} points`;
+    } else {
+      statusEl.textContent = 'Aucune mesure pour le moment';
+    }
+    draw(rows);
+  } catch (e) {
+    statusEl.textContent = e.message;
+  }
+}
+hoursEl.onchange = refresh;
+refresh();
+setInterval(refresh, 30000);
+</script>
+</body>
+</html>
